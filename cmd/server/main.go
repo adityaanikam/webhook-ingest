@@ -40,6 +40,17 @@ func main() {
 	defer func() { _ = rdb.Close() }()
 
 	svc := ingest.New(st, stats.NewCache(), rdb, log)
+
+	// Before serving anything: the cache is empty on a cold process, and the
+	// stats endpoint reads from it. Starting without this means reporting
+	// zeros for every account until each one receives its next call. Treated
+	// as fatal like the other startup steps — serving totals that are known
+	// to be wrong is worse than failing to start.
+	if err := svc.RestoreStats(ctx); err != nil {
+		log.Error("restore account stats", "err", err)
+		os.Exit(1)
+	}
+
 	srv := &http.Server{Addr: cfg.HTTPAddr, Handler: httpapi.NewRouter(svc, log)}
 
 	go func() {

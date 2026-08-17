@@ -175,6 +175,28 @@ func (s *Store) IncrementAccountStats(ctx context.Context, accountID string, dur
 	return err
 }
 
+// AllAccountStats reads every durable per-account aggregate, keyed by account.
+// It exists to seed the in-memory cache at startup.
+func (s *Store) AllAccountStats(ctx context.Context) (map[string]Stats, error) {
+	rows, err := s.pool.Query(ctx,
+		`SELECT account_id, call_count, total_duration_sec FROM account_stats`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	out := make(map[string]Stats)
+	for rows.Next() {
+		var accountID string
+		var st Stats
+		if err := rows.Scan(&accountID, &st.CallCount, &st.TotalDurationSec); err != nil {
+			return nil, err
+		}
+		out[accountID] = st
+	}
+	return out, rows.Err()
+}
+
 // AccountStats reads the durable aggregate. A missing account reads as zero.
 func (s *Store) AccountStats(ctx context.Context, accountID string) (Stats, error) {
 	var st Stats

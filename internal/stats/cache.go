@@ -23,6 +23,23 @@ func NewCache() *Cache {
 	return &Cache{m: make(map[string]*AccountStats)}
 }
 
+// Restore seeds the cache with totals that are already durable in Postgres,
+// replacing whatever is held for the accounts it covers.
+//
+// It is meant for startup, before the service begins accepting deliveries:
+// applied later it would discard any calls recorded in the meantime.
+func (c *Cache) Restore(totals map[string]AccountStats) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
+	for accountID, st := range totals {
+		// Copy per iteration: the map holds pointers, and handing out the
+		// address of the loop's own variable would alias every entry.
+		seeded := st
+		c.m[accountID] = &seeded
+	}
+}
+
 // Get returns a snapshot of an account's totals. Unknown accounts read as zero.
 func (c *Cache) Get(accountID string) AccountStats {
 	c.mu.RLock()

@@ -46,6 +46,32 @@ func (s *Service) Stats(accountID string) stats.AccountStats {
 	return s.cache.Get(accountID)
 }
 
+// RestoreStats seeds the in-memory totals from the durable aggregate in
+// Postgres.
+//
+// The cache lives in the process and starts empty, so without this every
+// restart serves zeros from the stats endpoint while Postgres holds the real
+// numbers — and an account only recovers once it happens to receive its next
+// call. Call it before the service starts accepting deliveries.
+func (s *Service) RestoreStats(ctx context.Context) error {
+	durable, err := s.store.AllAccountStats(ctx)
+	if err != nil {
+		return err
+	}
+
+	seed := make(map[string]stats.AccountStats, len(durable))
+	for accountID, st := range durable {
+		seed[accountID] = stats.AccountStats{
+			CallCount:        st.CallCount,
+			TotalDurationSec: st.TotalDurationSec,
+		}
+	}
+	s.cache.Restore(seed)
+
+	s.log.Info("restored account stats from postgres", "accounts", len(seed))
+	return nil
+}
+
 // Wait blocks until the background processing started by Ingest has finished,
 // or until ctx is done, whichever happens first. It reports ctx.Err() if the
 // deadline arrives with work still running.

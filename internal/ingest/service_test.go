@@ -86,6 +86,48 @@ func TestDuplicateDeliveryIsIgnored(t *testing.T) {
 	}
 }
 
+// TestRestoreStatsSurvivesRestart covers the gap between the two copies of the
+// same numbers: the durable aggregate in Postgres and the in-memory cache the
+// stats endpoint actually reads.
+//
+// The cache belongs to the process and starts empty, so a fresh Service reports
+// zeros for accounts Postgres knows all about. A second Service built against
+// the same database stands in for the process after a deploy.
+func TestRestoreStatsSurvivesRestart(t *testing.T) {
+	svc, st := testutil.NewService(t)
+	eventID, callID, accountID := testutil.IDs(t, st)
+	ctx := context.Background()
+
+	evt := ingest.Event{
+		EventID:     eventID,
+		CallID:      callID,
+		AccountID:   accountID,
+		Status:      "completed",
+		DurationSec: 143,
+		OccurredAt:  time.Now().UTC(),
+	}
+	if err := svc.Ingest(ctx, evt); err != nil {
+		t.Fatalf("Ingest: %v", err)
+	}
+
+	restarted, _ := testutil.NewService(t)
+
+	// The state the old code shipped in, and the reason the endpoint went
+	// quiet after every deploy.
+	if got := restarted.Stats(accountID); got.CallCount != 0 {
+		t.Fatalf("a cold cache reported %+v, want zero before restoring", got)
+	}
+
+	if err := restarted.RestoreStats(ctx); err != nil {
+		t.Fatalf("RestoreStats: %v", err)
+	}
+
+	got := restarted.Stats(accountID)
+	if got.CallCount != 1 || got.TotalDurationSec != 143 {
+		t.Fatalf("after restore: got %+v, want CallCount=1 TotalDurationSec=143", got)
+	}
+}
+
 // TestFailedIngestDoesNotBlockRetry pins the invariant that makes retrying safe.
 //
 // Ingestion performs three writes: record the event, refresh the call, fold the
