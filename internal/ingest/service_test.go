@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"net/http"
 	"strings"
+	"sync"
 	"testing"
 
 	"github.com/convin/webhook-ingest/internal/testutil"
@@ -80,5 +81,79 @@ func TestDuplicateDeliveryIsIgnored(t *testing.T) {
 	}
 	if n != 1 {
 		t.Fatalf("stored %d copies of %s, want 1", n, eventID)
+	}
+}
+
+// TestConcurrentRedeliveriesCountOnce covers the case the sequential
+// duplicate test above cannot reach.
+//
+// Ingest checks whether an event exists and then inserts it as two separate
+// statements. Deliveries arriving one after another are fine: the second one
+// sees the first one's row. Deliveries arriving together are not — they all
+// run the existence check before any of them has inserted, every check comes
+// back false, and each goroutine goes on to insert a row and increment the
+// account aggregate.
+//
+// The provider retries on any non-2xx and occasionally redelivers after a 200,
+// so overlapping deliveries of one event_id are expected in production, not
+// exotic.
+func TestConcurrentRedeliveriesCountOnce(t *testing.T) {
+	srv, st := testutil.NewServer(t)
+	eventID, callID, accountID := testutil.IDs(t, st)
+	ctx := context.Background()
+
+	const deliveries = 50
+	body := eventJSON(eventID, callID, accountID)
+
+	// Every goroutine blocks on start so the deliveries overlap as tightly as
+	// possible rather than trickling out as they are spawned.
+	var wg sync.WaitGroup
+	start := make(chan struct{})
+	errs := make(chan error, deliveries)
+
+	for i := 0; i < deliveries; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			<-start
+
+			resp, err := http.Post(srv.URL+"/webhooks/calls", "application/json", strings.NewReader(body))
+			if err != nil {
+				errs <- err
+				return
+			}
+			defer func() { _ = resp.Body.Close() }()
+			if resp.StatusCode != http.StatusOK {
+				errs <- fmt.Errorf("got %d, want 200", resp.StatusCode)
+			}
+		}()
+	}
+
+	close(start)
+	wg.Wait()
+	close(errs)
+
+	for err := range errs {
+		t.Fatalf("delivery: %v", err)
+	}
+
+	var stored int
+	row := st.Pool().QueryRow(ctx, `SELECT count(*) FROM events WHERE event_id = $1`, eventID)
+	if err := row.Scan(&stored); err != nil {
+		t.Fatalf("scan events: %v", err)
+	}
+	if stored != 1 {
+		t.Errorf("stored %d copies of %s, want 1", stored, eventID)
+	}
+
+	got, err := st.AccountStats(ctx, accountID)
+	if err != nil {
+		t.Fatalf("AccountStats: %v", err)
+	}
+	if got.CallCount != 1 {
+		t.Errorf("account call_count is %d, want 1", got.CallCount)
+	}
+	if got.TotalDurationSec != 143 {
+		t.Errorf("account total_duration_sec is %d, want 143", got.TotalDurationSec)
 	}
 }
