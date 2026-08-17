@@ -7,6 +7,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/convin/webhook-ingest/internal/testutil"
 )
@@ -81,6 +82,45 @@ func TestDuplicateDeliveryIsIgnored(t *testing.T) {
 	}
 	if n != 1 {
 		t.Fatalf("stored %d copies of %s, want 1", n, eventID)
+	}
+}
+
+// TestRecordingIsMarkedProcessed checks that the asynchronous half of
+// ingestion actually finishes.
+//
+// Ingest hands processRecording the request context, which net/http cancels
+// the moment the handler returns. The goroutine then sleeps past that point
+// and issues its UPDATE against a context that is already cancelled, so the
+// query is refused and recording_processed stays false. The returned error
+// goes nowhere, which is why the failure never appeared in the logs either.
+func TestRecordingIsMarkedProcessed(t *testing.T) {
+	srv, st := testutil.NewServer(t)
+	eventID, callID, accountID := testutil.IDs(t, st)
+	ctx := context.Background()
+
+	body := eventJSON(eventID, callID, accountID)
+	if resp := post(t, srv.URL+"/webhooks/calls", body); resp.StatusCode != http.StatusOK {
+		t.Fatalf("got %d, want 200", resp.StatusCode)
+	}
+
+	// The work is deliberately off the request path, so the flag is not
+	// expected to be set the instant the response arrives. Poll for it
+	// instead of sleeping for a fixed guess at how long it should take.
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		var processed bool
+		row := st.Pool().QueryRow(ctx,
+			`SELECT recording_processed FROM calls WHERE call_id = $1`, callID)
+		if err := row.Scan(&processed); err != nil {
+			t.Fatalf("scan: %v", err)
+		}
+		if processed {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("recording for %s was never marked processed", callID)
+		}
+		time.Sleep(20 * time.Millisecond)
 	}
 }
 
