@@ -36,7 +36,14 @@ func (c *Cache) Get(accountID string) AccountStats {
 }
 
 // Record folds one completed call into an account's running totals.
+//
+// Every delivery calls this from its own handler goroutine, so it takes the
+// write lock: it both inserts into the map and read-modify-writes the
+// counters, and neither is safe to do concurrently.
 func (c *Cache) Record(accountID string, durationSec int) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
 	s, ok := c.m[accountID]
 	if !ok {
 		s = &AccountStats{}
