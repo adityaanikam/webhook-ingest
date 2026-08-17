@@ -33,6 +33,33 @@ type Store struct {
 	pool *pgxpool.Pool
 }
 
+// Statements shared between the single-statement helpers, which run on the
+// pool, and RecordDelivery, which runs them inside one transaction. Keeping one
+// copy of each means the two paths cannot drift apart.
+const (
+	insertEventIfNewSQL = `
+		INSERT INTO events (event_id, call_id, account_id, payload)
+		VALUES ($1, $2, $3, $4)
+		ON CONFLICT (event_id) DO NOTHING
+		RETURNING id`
+
+	upsertCallSQL = `
+		INSERT INTO calls (call_id, account_id, status, duration_sec, recording_url, updated_at)
+		VALUES ($1, $2, $3, $4, $5, now())
+		ON CONFLICT (call_id) DO UPDATE SET
+		    status        = EXCLUDED.status,
+		    duration_sec  = EXCLUDED.duration_sec,
+		    recording_url = EXCLUDED.recording_url,
+		    updated_at    = now()`
+
+	incrementAccountStatsSQL = `
+		INSERT INTO account_stats (account_id, call_count, total_duration_sec)
+		VALUES ($1, 1, $2)
+		ON CONFLICT (account_id) DO UPDATE SET
+		    call_count         = account_stats.call_count + 1,
+		    total_duration_sec = account_stats.total_duration_sec + EXCLUDED.total_duration_sec`
+)
+
 // New opens a connection pool bounded to maxConns.
 func New(ctx context.Context, dsn string, maxConns int32) (*Store, error) {
 	cfg, err := pgxpool.ParseConfig(dsn)
@@ -81,19 +108,30 @@ func (s *Store) InsertEvent(ctx context.Context, e Event) error {
 	return err
 }
 
-// InsertEventIfNew stores the raw delivery and reports whether it was new.
+// RecordDelivery stores the event, refreshes its call, and folds that call into
+// the account aggregate as one atomic unit. It reports whether the event was
+// new; a false return means it was already stored and nothing was written.
 //
-// The unique index on event_id decides the outcome, not the caller: whichever
-// delivery wins the insert gets its row back, and any delivery that collides
-// with an already-stored event_id gets no rows at all. A false return means
-// this delivery is a redelivery and must not be counted again.
-func (s *Store) InsertEventIfNew(ctx context.Context, e Event) (bool, error) {
+// The three writes share a transaction because the event row doubles as the
+// deduplication record. Committed on its own, it would mark the delivery as
+// handled even when a later write failed, and the provider's retry would then
+// be discarded as a duplicate — losing the call for good. The record of having
+// seen a delivery must not outlive the work that delivery was meant to do.
+//
+// Which delivery wins is decided by the unique index on event_id rather than by
+// the caller: the winner gets its row back from RETURNING, and any delivery
+// colliding with a stored event_id gets no rows at all.
+func (s *Store) RecordDelivery(ctx context.Context, e Event) (bool, error) {
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		return false, err
+	}
+	// Undoes every write above unless the commit lands first, in which case
+	// this rollback is a no-op.
+	defer func() { _ = tx.Rollback(ctx) }()
+
 	var id int64
-	err := s.pool.QueryRow(ctx,
-		`INSERT INTO events (event_id, call_id, account_id, payload)
-		 VALUES ($1, $2, $3, $4)
-		 ON CONFLICT (event_id) DO NOTHING
-		 RETURNING id`,
+	err = tx.QueryRow(ctx, insertEventIfNewSQL,
 		e.EventID, e.CallID, e.AccountID, e.Payload).Scan(&id)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return false, nil
@@ -101,19 +139,24 @@ func (s *Store) InsertEventIfNew(ctx context.Context, e Event) (bool, error) {
 	if err != nil {
 		return false, err
 	}
+
+	if _, err := tx.Exec(ctx, upsertCallSQL,
+		e.CallID, e.AccountID, e.Status, e.DurationSec, e.RecordingURL); err != nil {
+		return false, err
+	}
+	if _, err := tx.Exec(ctx, incrementAccountStatsSQL, e.AccountID, e.DurationSec); err != nil {
+		return false, err
+	}
+
+	if err := tx.Commit(ctx); err != nil {
+		return false, err
+	}
 	return true, nil
 }
 
 // UpsertCall creates or refreshes the call record for this event.
 func (s *Store) UpsertCall(ctx context.Context, e Event) error {
-	_, err := s.pool.Exec(ctx,
-		`INSERT INTO calls (call_id, account_id, status, duration_sec, recording_url, updated_at)
-		 VALUES ($1, $2, $3, $4, $5, now())
-		 ON CONFLICT (call_id) DO UPDATE SET
-		     status        = EXCLUDED.status,
-		     duration_sec  = EXCLUDED.duration_sec,
-		     recording_url = EXCLUDED.recording_url,
-		     updated_at    = now()`,
+	_, err := s.pool.Exec(ctx, upsertCallSQL,
 		e.CallID, e.AccountID, e.Status, e.DurationSec, e.RecordingURL)
 	return err
 }
@@ -128,13 +171,7 @@ func (s *Store) MarkRecordingProcessed(ctx context.Context, callID string) error
 
 // IncrementAccountStats folds one completed call into the durable aggregate.
 func (s *Store) IncrementAccountStats(ctx context.Context, accountID string, durationSec int) error {
-	_, err := s.pool.Exec(ctx,
-		`INSERT INTO account_stats (account_id, call_count, total_duration_sec)
-		 VALUES ($1, 1, $2)
-		 ON CONFLICT (account_id) DO UPDATE SET
-		     call_count         = account_stats.call_count + 1,
-		     total_duration_sec = account_stats.total_duration_sec + EXCLUDED.total_duration_sec`,
-		accountID, durationSec)
+	_, err := s.pool.Exec(ctx, incrementAccountStatsSQL, accountID, durationSec)
 	return err
 }
 

@@ -85,26 +85,22 @@ func (s *Service) Ingest(ctx context.Context, evt Event) error {
 		OccurredAt:   evt.OccurredAt,
 		Payload:      payload,
 	}
-	// The insert is the deduplication point. Asking whether the event exists
-	// and then inserting it leaves a window between the two statements in
-	// which every concurrent redelivery sees "not present" and proceeds, so
-	// the decision is delegated to the unique index instead: exactly one
-	// delivery creates the row, and the rest stop here having counted nothing.
-	inserted, err := s.store.InsertEventIfNew(ctx, rec)
+	// One transaction decides everything durable about this delivery. Asking
+	// whether the event exists and then inserting it left a window in which
+	// every concurrent redelivery saw "not present" and proceeded, so the
+	// decision belongs to the unique index instead: exactly one delivery
+	// commits, and the rest stop here having counted nothing.
+	recorded, err := s.store.RecordDelivery(ctx, rec)
 	if err != nil {
 		return err
 	}
-	if !inserted {
+	if !recorded {
 		s.log.Info("duplicate delivery ignored", "event_id", evt.EventID)
 		return nil
 	}
 
-	if err := s.store.UpsertCall(ctx, rec); err != nil {
-		return err
-	}
-	if err := s.store.IncrementAccountStats(ctx, rec.AccountID, rec.DurationSec); err != nil {
-		return err
-	}
+	// Only after the transaction commits, so a rolled-back delivery cannot
+	// leave the in-memory totals ahead of the durable ones.
 	s.cache.Record(rec.AccountID, rec.DurationSec)
 
 	// Recordings are slow to fetch, so that part does not block the provider.
