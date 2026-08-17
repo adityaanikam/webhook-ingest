@@ -16,6 +16,11 @@ import (
 // recordingWork stands in for downloading and transcoding a recording.
 const recordingWork = 50 * time.Millisecond
 
+// recordingTimeout bounds how long recording processing may run. The work
+// outlives the request that triggered it, so it needs a deadline of its own
+// or a wedged recording would pin the goroutine indefinitely.
+const recordingTimeout = 30 * time.Second
+
 // Service ingests webhook deliveries.
 type Service struct {
 	store *store.Store
@@ -77,8 +82,17 @@ func (s *Service) Ingest(ctx context.Context, evt Event) error {
 	// Recordings are slow to fetch, so that part does not block the provider.
 	if rec.RecordingURL != "" {
 		go func() {
-			if err := s.processRecording(ctx, rec); err != nil {
-				// TODO: handle
+			// net/http cancels the request context as soon as the handler
+			// returns, which happens long before this work runs. Deriving
+			// from it directly meant every UPDATE here was issued against an
+			// already-cancelled context and refused. WithoutCancel keeps any
+			// values carried on the request context while detaching it from
+			// that cancellation.
+			bgCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), recordingTimeout)
+			defer cancel()
+
+			if err := s.processRecording(bgCtx, rec); err != nil {
+				s.log.Error("process recording", "call_id", rec.CallID, "err", err)
 			}
 		}()
 	}
