@@ -60,4 +60,12 @@ func main() {
 	if err := srv.Shutdown(shutdownCtx); err != nil {
 		log.Error("shutdown", "err", err)
 	}
+
+	// Shutdown returns once in-flight requests are done, but ingestion starts
+	// recording processing that outlives the request it came from. Without
+	// this the process exits straight through that work and a deploy silently
+	// drops whatever was mid-flight. Both drains share one shutdown budget.
+	if err := svc.Wait(shutdownCtx); err != nil {
+		log.Error("drain background work", "err", err)
+	}
 }

@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"log/slog"
+	"sync"
 	"time"
 
 	"github.com/redis/go-redis/v9"
@@ -27,6 +28,12 @@ type Service struct {
 	cache *stats.Cache
 	rdb   *redis.Client
 	log   *slog.Logger
+
+	// bg tracks recording processing started by Ingest. http.Server.Shutdown
+	// drains in-flight requests, but these tasks outlive the request that
+	// spawned them, so they need to be counted separately or a deploy exits
+	// while they are still running.
+	bg sync.WaitGroup
 }
 
 // New builds a Service.
@@ -37,6 +44,27 @@ func New(s *store.Store, c *stats.Cache, rdb *redis.Client, log *slog.Logger) *S
 // Stats returns the cached totals for an account.
 func (s *Service) Stats(accountID string) stats.AccountStats {
 	return s.cache.Get(accountID)
+}
+
+// Wait blocks until the background processing started by Ingest has finished,
+// or until ctx is done, whichever happens first. It reports ctx.Err() if the
+// deadline arrives with work still running.
+//
+// Callers are expected to have stopped accepting new deliveries first — Wait
+// drains what is already running, it does not stop Ingest starting more.
+func (s *Service) Wait(ctx context.Context) error {
+	done := make(chan struct{})
+	go func() {
+		s.bg.Wait()
+		close(done)
+	}()
+
+	select {
+	case <-done:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
 }
 
 // Ingest stores a delivery and kicks off processing. Processing runs
@@ -81,7 +109,10 @@ func (s *Service) Ingest(ctx context.Context, evt Event) error {
 
 	// Recordings are slow to fetch, so that part does not block the provider.
 	if rec.RecordingURL != "" {
+		s.bg.Add(1)
 		go func() {
+			defer s.bg.Done()
+
 			// net/http cancels the request context as soon as the handler
 			// returns, which happens long before this work runs. Deriving
 			// from it directly meant every UPDATE here was issued against an

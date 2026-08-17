@@ -9,6 +9,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/convin/webhook-ingest/internal/ingest"
 	"github.com/convin/webhook-ingest/internal/testutil"
 )
 
@@ -82,6 +83,53 @@ func TestDuplicateDeliveryIsIgnored(t *testing.T) {
 	}
 	if n != 1 {
 		t.Fatalf("stored %d copies of %s, want 1", n, eventID)
+	}
+}
+
+// TestWaitDrainsBackgroundWork pins down what shutdown has to guarantee.
+//
+// Ingest starts recording processing in a goroutine that outlives the request
+// it came from. http.Server.Shutdown drains in-flight requests and returns,
+// so a process that exits at that point walks straight through this work —
+// which is what made in-flight recordings vanish on every deploy.
+//
+// Wait is the drain that closes that gap, and the assertion below deliberately
+// does not poll: if the flag is not already set the moment Wait returns, then
+// Wait has not done its job.
+func TestWaitDrainsBackgroundWork(t *testing.T) {
+	svc, st := testutil.NewService(t)
+	eventID, callID, accountID := testutil.IDs(t, st)
+	ctx := context.Background()
+
+	evt := ingest.Event{
+		EventID:      eventID,
+		CallID:       callID,
+		AccountID:    accountID,
+		Status:       "completed",
+		DurationSec:  143,
+		RecordingURL: "https://recordings.example.com/" + callID + ".wav",
+		OccurredAt:   time.Now().UTC(),
+	}
+	if err := svc.Ingest(ctx, evt); err != nil {
+		t.Fatalf("Ingest: %v", err)
+	}
+
+	// Stands in for what main does on SIGTERM once the HTTP server has
+	// stopped accepting connections.
+	waitCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	if err := svc.Wait(waitCtx); err != nil {
+		t.Fatalf("Wait: %v", err)
+	}
+
+	var processed bool
+	row := st.Pool().QueryRow(ctx,
+		`SELECT recording_processed FROM calls WHERE call_id = $1`, callID)
+	if err := row.Scan(&processed); err != nil {
+		t.Fatalf("scan: %v", err)
+	}
+	if !processed {
+		t.Fatal("Wait returned while recording processing was still running")
 	}
 }
 

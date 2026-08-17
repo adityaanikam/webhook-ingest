@@ -57,9 +57,11 @@ func NewStore(t *testing.T) *store.Store {
 	return s
 }
 
-// NewServer starts an in-process HTTP server backed by the configured
-// Postgres and Redis, and returns it alongside the store for assertions.
-func NewServer(t *testing.T) (*httptest.Server, *store.Store) {
+// NewService builds a Service backed by the configured Postgres and Redis,
+// with no HTTP server in front of it, and returns it alongside the store for
+// assertions. Use it for behaviour that is not reachable through a request —
+// draining background work on shutdown, for instance.
+func NewService(t *testing.T) (*ingest.Service, *store.Store) {
 	t.Helper()
 	cfg := config.Load()
 
@@ -72,8 +74,17 @@ func NewServer(t *testing.T) (*httptest.Server, *store.Store) {
 	t.Cleanup(func() { _ = rdb.Close() })
 
 	log := slog.New(slog.NewTextHandler(io.Discard, nil))
-	svc := ingest.New(s, stats.NewCache(), rdb, log)
+	return ingest.New(s, stats.NewCache(), rdb, log), s
+}
 
+// NewServer starts an in-process HTTP server backed by the configured
+// Postgres and Redis, and returns it alongside the store for assertions.
+func NewServer(t *testing.T) (*httptest.Server, *store.Store) {
+	t.Helper()
+
+	svc, s := NewService(t)
+
+	log := slog.New(slog.NewTextHandler(io.Discard, nil))
 	srv := httptest.NewServer(httpapi.NewRouter(svc, log))
 	t.Cleanup(srv.Close)
 	return srv, s
