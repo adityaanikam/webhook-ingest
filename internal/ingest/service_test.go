@@ -86,6 +86,64 @@ func TestDuplicateDeliveryIsIgnored(t *testing.T) {
 	}
 }
 
+// TestFailedIngestDoesNotBlockRetry pins the invariant that makes retrying safe.
+//
+// Ingestion performs three writes: record the event, refresh the call, fold the
+// call into the account aggregate. Run as independent statements, a failure in
+// a later one leaves the event row already committed — so the delivery is
+// marked as seen while its stats were never applied. The provider retries, the
+// unique index deduplicates the retry as an event it has already handled, and
+// the call is lost permanently with a 500 as its only trace.
+//
+// Deduplicating on the event row is what makes this sharp: the record of having
+// seen a delivery must not outlive the work that delivery was supposed to do.
+//
+// calls.duration_sec is an INT, and Validate only rejects negatives, so a
+// duration past int32 passes validation and fails at the call upsert. It stands
+// in here for any mid-ingest failure.
+func TestFailedIngestDoesNotBlockRetry(t *testing.T) {
+	srv, st := testutil.NewServer(t)
+	eventID, callID, accountID := testutil.IDs(t, st)
+	ctx := context.Background()
+
+	overflows := fmt.Sprintf(`{
+	  "event_id":      %q,
+	  "call_id":       %q,
+	  "account_id":    %q,
+	  "status":        "completed",
+	  "duration_sec":  3000000000,
+	  "recording_url": "https://recordings.example.com/%s.wav",
+	  "occurred_at":   "2026-08-13T09:12:00Z"
+	}`, eventID, callID, accountID, callID)
+
+	if resp := post(t, srv.URL+"/webhooks/calls", overflows); resp.StatusCode != http.StatusInternalServerError {
+		t.Fatalf("got %d, want 500", resp.StatusCode)
+	}
+
+	var stored int
+	row := st.Pool().QueryRow(ctx, `SELECT count(*) FROM events WHERE event_id = $1`, eventID)
+	if err := row.Scan(&stored); err != nil {
+		t.Fatalf("scan events: %v", err)
+	}
+	if stored != 0 {
+		t.Fatalf("the failed delivery left %d event rows behind, want 0", stored)
+	}
+
+	// The provider retries after the 500. Nothing from the failed attempt may
+	// stand in the way of that retry being counted.
+	if resp := post(t, srv.URL+"/webhooks/calls", eventJSON(eventID, callID, accountID)); resp.StatusCode != http.StatusOK {
+		t.Fatalf("retry: got %d, want 200", resp.StatusCode)
+	}
+
+	got, err := st.AccountStats(ctx, accountID)
+	if err != nil {
+		t.Fatalf("AccountStats: %v", err)
+	}
+	if got.CallCount != 1 || got.TotalDurationSec != 143 {
+		t.Fatalf("after retry: got %+v, want CallCount=1 TotalDurationSec=143", got)
+	}
+}
+
 // TestWaitDrainsBackgroundWork pins down what shutdown has to guarantee.
 //
 // Ingest starts recording processing in a goroutine that outlives the request
