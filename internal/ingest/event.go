@@ -3,8 +3,15 @@ package ingest
 import (
 	"errors"
 	"fmt"
+	"math"
 	"time"
 )
+
+// maxDurationSec is what calls.duration_sec can hold. Go's int is 64-bit, so a
+// larger value passes through the decoder untouched and only fails once the
+// call upsert reaches Postgres — turning a malformed payload into a 500 and a
+// pointless provider retry. Rejecting it here makes it the 400 it always was.
+const maxDurationSec = math.MaxInt32
 
 // Event is the call-completion webhook payload sent by the telephony provider.
 type Event struct {
@@ -39,6 +46,9 @@ func (e Event) Validate() error {
 	}
 	if e.DurationSec < 0 {
 		return errors.New("duration_sec must not be negative")
+	}
+	if e.DurationSec > maxDurationSec {
+		return fmt.Errorf("duration_sec must not exceed %d", maxDurationSec)
 	}
 	return nil
 }

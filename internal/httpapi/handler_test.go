@@ -102,3 +102,23 @@ func TestWebhookRespondsJSON(t *testing.T) {
 		t.Fatalf("Content-Type is %q, want application/json", ct)
 	}
 }
+
+// TestWebhookRejectsOversizedDuration covers a payload the database cannot
+// store but the decoder happily accepts.
+//
+// Go's int is 64-bit and calls.duration_sec is an INT, so a duration past int32
+// used to pass validation and fail at the upsert. That turned a malformed
+// payload into a 500 — and since the provider retries every non-2xx, the same
+// unstorable delivery would be retried indefinitely.
+func TestWebhookRejectsOversizedDuration(t *testing.T) {
+	srv, st := testutil.NewServer(t)
+	eventID, callID, accountID := testutil.IDs(t, st)
+
+	body := fmt.Sprintf(
+		`{"event_id":%q,"call_id":%q,"account_id":%q,"status":"completed","duration_sec":3000000000}`,
+		eventID, callID, accountID)
+	resp := post(t, srv.URL+"/webhooks/calls", body)
+	if resp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("got %d, want 400", resp.StatusCode)
+	}
+}

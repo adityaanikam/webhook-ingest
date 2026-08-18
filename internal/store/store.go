@@ -4,11 +4,17 @@ package store
 import (
 	"context"
 	"errors"
+	"fmt"
 	"time"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 )
+
+// connectTimeout bounds the initial connection check. A Postgres that hangs
+// rather than refusing would otherwise hold startup open indefinitely, and the
+// service has no retry to fall back on.
+const connectTimeout = 10 * time.Second
 
 // Event is one call-completion webhook delivery.
 type Event struct {
@@ -101,7 +107,9 @@ func New(ctx context.Context, dsn string, maxConns int32) (*Store, error) {
 	if err != nil {
 		return nil, err
 	}
-	if err := pool.Ping(ctx); err != nil {
+	pingCtx, cancel := context.WithTimeout(ctx, connectTimeout)
+	defer cancel()
+	if err := pool.Ping(pingCtx); err != nil {
 		pool.Close()
 		return nil, err
 	}
@@ -128,11 +136,19 @@ func (s *Store) EventExists(ctx context.Context, eventID string) (bool, error) {
 	return true, nil
 }
 
-// InsertEvent stores the raw delivery.
+// InsertEvent stores the raw delivery, leaving an already-stored event_id
+// untouched.
+//
+// The unique index added in 002 turns a second insert of the same event_id
+// into an error, where before it silently created a duplicate row. Ignoring
+// the conflict keeps this idempotent for callers that only want the event on
+// record. Callers that need to know whether the event was new, and that need
+// the call and the aggregate updated with it, want RecordDelivery instead.
 func (s *Store) InsertEvent(ctx context.Context, e Event) error {
 	_, err := s.pool.Exec(ctx,
 		`INSERT INTO events (event_id, call_id, account_id, payload)
-		 VALUES ($1, $2, $3, $4)`,
+		 VALUES ($1, $2, $3, $4)
+		 ON CONFLICT (event_id) DO NOTHING`,
 		e.EventID, e.CallID, e.AccountID, e.Payload)
 	return err
 }
@@ -218,11 +234,21 @@ func (s *Store) UpsertCall(ctx context.Context, e Event) error {
 }
 
 // MarkRecordingProcessed flags the call's recording as handled.
+//
+// Matching no row is reported as an error rather than passing silently: the
+// call is written before processing is ever started, so a miss means the row
+// disappeared underneath us, not that there was nothing to do.
 func (s *Store) MarkRecordingProcessed(ctx context.Context, callID string) error {
-	_, err := s.pool.Exec(ctx,
+	tag, err := s.pool.Exec(ctx,
 		`UPDATE calls SET recording_processed = TRUE, updated_at = now()
 		 WHERE call_id = $1`, callID)
-	return err
+	if err != nil {
+		return err
+	}
+	if tag.RowsAffected() == 0 {
+		return fmt.Errorf("no call with id %q", callID)
+	}
+	return nil
 }
 
 // IncrementAccountStats folds one completed call into the durable aggregate.
