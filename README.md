@@ -1,64 +1,63 @@
 # webhook-ingest
 
-A Go service that receives call-completion webhooks from our telephony provider,
-stores them, and updates per-account call statistics.
+Go service that receives call-completion webhooks from a telephony provider,
+stores them, and keeps per-account call stats.
 
-It is in production. It is misbehaving.
+This started as a take-home assignment shipped in a known-broken state. This
+README describes the fixed service as submitted; the reasoning behind each fix
+and the tradeoffs are in [SOLUTION.md](SOLUTION.md).
 
-## The incident
+## What was wrong
 
-Last week operations filed this:
+Concurrent webhook redeliveries could double-count a call. An unlocked
+in-memory cache lost updates under load. Recordings never got marked processed
+because the background job ran on a context that was already cancelled by the
+time it started. A deploy could drop whatever recording work was still
+in-flight. A partial write could mark a delivery as seen without ever applying
+its stats, which meant the provider's retry got silently discarded. Stats came
+back as zero after every restart. And once redelivery dedup was fixed, a
+second counting bug turned up: a call restated under a new event_id was
+counted twice instead of once.
 
-> Duplicate call records are showing up in the dashboard, and account
-> call-counts are drifting higher than the actual number of calls. Calls are
-> landing but their recordings never get marked processed — and there's nothing
-> in the logs about it. On top of that, every time we deploy, whatever was in
-> flight seems to just disappear.
-
-Nobody has had time to look into it. That's your job.
-
-**The test suite in this repo does not cover everything that's broken.**
-
-## Your task
-
-1. **Find and fix the defects.** Start from the symptoms above. Add tests that
-   demonstrate each problem before you fix it.
-
-2. **Make ingestion idempotent.** Our provider delivers **at least once**: it
-   retries any non-2xx response, and it will occasionally redeliver an event even
-   after a 200. The `event_id` field is stable across redeliveries. Ingesting the
-   same event twice must not double-count anything.
-
-   How you guarantee that is your call. Postgres and Redis are both running and
-   connected. Pick an approach and be ready to defend it.
-
-3. **Write a short document** (`SOLUTION.md`, about half a page):
-   - What was broken, and why
-   - Why you chose your deduplication strategy over the alternatives
-   - What you would change if this had to handle 10,000 webhooks/sec
+All of that's fixed now, with a test for each one — see the commit history,
+most fixes have a failing test in the commit before them. `SOLUTION.md` has
+the full writeup, including why I picked a Postgres unique index over Redis
+for deduplication, and what's still not fixed (documented, not built, since
+auth/signing/rate-limiting are out of scope for this exercise).
 
 ## Running it
 
 ```bash
-docker compose up -d --build   # Postgres, Redis, and the service
+docker compose up -d --build   # postgres, redis, the service
 curl localhost:8080/healthz    # -> ok
-go test ./...                  # the visible test suite
+go test ./...
 ```
 
-`make reset` tears everything down, wipes the volumes, and starts fresh.
+To wipe and start clean: `docker compose down -v && docker compose up -d --build`.
 
-**Already running Postgres or Redis locally?** The published host ports are
-overridable — copy `.env.example` to `.env` and change `APP_PORT`,
-`POSTGRES_PORT`, `REDIS_PORT`, then point `DATABASE_URL` and `REDIS_ADDR` at
-your chosen ports so `go test ./...` finds them.
+The postgres healthcheck can report healthy before postgres is actually
+accepting TCP connections — it checks over the unix socket while the init
+scripts are still running. If the app container exits on first boot, that's
+why; `docker compose up -d app` again once postgres is up.
 
-Tests run against the Postgres started by Compose, so bring the stack up first.
-They clean up after themselves and are safe to run repeatedly.
+Already running postgres or redis locally? Copy `.env.example` to `.env`,
+change `APP_PORT` / `POSTGRES_PORT` / `REDIS_PORT`, and point `DATABASE_URL` /
+`REDIS_ADDR` at your ports.
 
-Migrations are plain SQL in `migrations/`, applied by Postgres on first start of
-an empty volume. Add new ones as `002_*.sql`, `003_*.sql` and run `make reset`.
+Migrations are plain SQL in `migrations/`, applied in order on first start of
+an empty volume.
 
-## The API
+To catch the cache race, run the suite with `-race` (needs a container since
+cgo's race detector doesn't build cleanly on Windows without a gcc toolchain):
+
+```bash
+docker run --rm -v "${PWD}:/src" -w /src --network webhook-ingest_default \
+  -e DATABASE_URL="postgres://webhook:webhook@postgres:5432/webhook?sslmode=disable" \
+  -e REDIS_ADDR="redis:6379" \
+  golang:1.25 go test -race ./...
+```
+
+## API
 
 **`POST /webhooks/calls`**
 
@@ -74,42 +73,27 @@ an empty volume. Add new ones as `002_*.sql`, `003_*.sql` and run `make reset`.
 }
 ```
 
-`status` is one of `completed`, `failed`, `no_answer`.
+`status` is `completed`, `failed`, or `no_answer`. Redelivering the same
+`event_id` is safe and won't double-count. `duration_sec` above int32 (or
+negative) gets rejected as a 400.
 
-**`GET /accounts/{account_id}/stats`** — returns the in-memory aggregate. The
-durable copy of the same numbers lives in the `account_stats` table.
+**`GET /accounts/{account_id}/stats`** — in-memory aggregate, seeded from the
+`account_stats` table at startup so it doesn't read as zero after a restart.
 
 **`GET /healthz`**
 
 ## Layout
 
 ```
-cmd/server/           entrypoint and wiring
-internal/config/      environment configuration
-internal/store/       Postgres repository
+cmd/server/           entrypoint
+internal/config/      env config
+internal/store/       Postgres repository — RecordDelivery does the event
+                       insert, call upsert, and stats update as one transaction
 internal/stats/       in-memory per-account totals
-internal/ingest/      webhook ingestion and processing
+internal/ingest/      webhook ingestion and recording processing
 internal/httpapi/     routes and handlers
-internal/redisclient/ Redis connection (connected; nothing uses it yet)
+internal/redisclient/ Redis connection — kept connected but not used for
+                       dedup; see SOLUTION.md for why
 internal/testutil/    shared test setup
-migrations/           schema
+migrations/           schema, applied in order
 ```
-
-## Ground rules
-
-- **Time box: 4 hours.** We would rather see two defects genuinely understood
-  than four papered over. If you run out of time, say what you would have done
-  next in `SOLUTION.md`.
-- **AI tools are allowed.** Use whatever you normally use. We will spend 30
-  minutes walking through your code together afterwards, so make sure you can
-  explain why every change you kept is correct.
-- Keep the entrypoint at `./cmd/server` and leave the `BUILD_FLAGS` argument in
-  the Dockerfile — our tooling depends on both.
-- The infrastructure works out of the box. If you are fighting Docker for more
-  than fifteen minutes, email us instead of burning your time box on it.
-
-## Submitting
-
-Push to a **public GitHub repository** and send us the link. Commit as you go —
-we read the history, and incremental commits with clear messages tell us more
-than one large final commit.
