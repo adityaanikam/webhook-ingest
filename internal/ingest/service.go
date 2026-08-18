@@ -156,6 +156,18 @@ func (s *Service) Ingest(ctx context.Context, evt Event) error {
 // processRecording downloads and transcodes the call recording, then marks
 // the call as done.
 func (s *Service) processRecording(ctx context.Context, rec store.Event) error {
-	time.Sleep(recordingWork)
+	// A plain sleep cannot be interrupted, so the deadline on ctx would cover
+	// only the database call below and not the slow part it is meant to bound.
+	// Shutdown would then block for however long the work takes regardless of
+	// its budget. Waiting on the context as well makes the deadline real.
+	timer := time.NewTimer(recordingWork)
+	defer timer.Stop()
+
+	select {
+	case <-timer.C:
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+
 	return s.store.MarkRecordingProcessed(ctx, rec.CallID)
 }
