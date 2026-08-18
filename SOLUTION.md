@@ -2,7 +2,9 @@
 
 ## What was broken
 
-Six defects. Four of them are in the ops report; two were sitting behind those.
+Eight defects. Four of them are in the ops report; four were sitting behind
+those, found by testing the fixes against the running service rather than
+stopping once the reported symptoms went quiet.
 
 **Duplicate records and inflated counts.** `Ingest` called `EventExists` and then
 `InsertEvent` as two separate statements. Sequential redeliveries were fine — the
@@ -31,8 +33,6 @@ this ever surfaced.
 `srv.Shutdown` drains in-flight requests and returns, and the process then exited
 straight through recording work that was still running.
 
-Two more that ops hadn't spotted:
-
 **Partial writes poisoning retries.** The event insert, call upsert and stats
 increment ran as three independent statements. If a later one failed, the event
 row had already committed, so the delivery was on record as handled while its
@@ -45,12 +45,33 @@ starts empty. `account_stats` held the real numbers the whole time and nothing
 ever loaded them, so an account only recovered when it happened to receive its
 next call.
 
+**The shutdown deadline on recording work was fake.** `processRecording` used
+`time.Sleep`, which nothing can interrupt, so the context I gave it only bounded
+the database call at the end. A shutdown that had already run out of budget still
+waited for the full sleep regardless. Found this one testing my own fix, not from
+the ops report — confirmed with `git stash` against the original code, which
+panics reaching a nil store because it never looks at the cancelled context
+before doing the work.
+
+**The account aggregate counted events instead of calls.** `calls.call_id` is a
+primary key and the call upsert replaces the row on conflict, so `calls` holds
+one row for a call however many events describe it — a correction, a later
+status update. `account_stats` was incremented per event regardless. One call
+reported twice under different `event_id`s came out as two calls with both
+durations summed: 220 seconds and a count of 2 for a call that lasted 120. This
+is the more literal reading of "counts drifting higher than the actual number of
+calls" in the ops report — a separate cause from the redelivery race, and one the
+first fix did not touch.
+
 ## Deduplication
 
 `events.event_id` now carries a unique index, and ingestion runs
 `INSERT ... ON CONFLICT (event_id) DO NOTHING RETURNING id` in one transaction
 with the call upsert and the stats increment. No row back means it is a
-redelivery, and we stop there.
+redelivery, and we stop there. Distinguishing a call's first report from a
+restatement uses the same transaction: `SELECT ... FOR UPDATE` on the call row
+before the upsert, so the account's `call_count` only moves on a genuinely new
+call and a restatement only adjusts the duration by the delta.
 
 The property I wanted is that the record of having seen a delivery commits in the
 same transaction as the work that delivery caused. It cannot outlive that work,
@@ -76,8 +97,8 @@ retention.
 ## At 10,000 webhooks/second
 
 This design does not hold at that rate. `DB_MAX_CONNS` is 20 and every delivery
-is a transaction with three writes, so that is 30,000 writes/second through 20
-connections before anything else goes wrong.
+is a transaction with three or four statements, so that is 30,000+
+statements/second through 20 connections before anything else goes wrong.
 
 I would make the endpoint a thin durable append — Kafka or Redis Streams —
 return 202, and process from consumer workers. Deduplication becomes two-tier:
@@ -87,9 +108,10 @@ Redis as an optimisation, never as the source of truth, for the same reason I di
 not use it alone.
 
 `account_stats` is the next bottleneck: one row per account under constant
-`UPDATE` contention. Either batch increments into short windows and flush them,
-or shard the counter across several rows per account and sum on read. `events`
-would need partitioning by `received_at` with a retention policy.
+`UPDATE` contention, worsened by the `SELECT ... FOR UPDATE` the restatement fix
+now takes on every call. Either batch increments into short windows and flush
+them, or shard the counter across several rows per account and sum on read.
+`events` would need partitioning by `received_at` with a retention policy.
 
 Recording work would move into a bounded worker pool with backoff and a
 dead-letter queue instead of one goroutine per delivery, which also removes the
@@ -99,31 +121,66 @@ short-TTL read-through.
 
 ## Not fixed
 
-Out of scope per the brief, but worth naming:
+Robustness gaps found while testing, judged lower priority than the eight
+defects above and left for the write-up rather than the time box:
 
-- No signature verification. Anyone who can reach the endpoint can inflate an
-  account's numbers. This is what I would do next.
-- The service exits on a failed database connection at startup with no retry, and
-  compose sets no restart policy, so a transient blip kills the container
-  permanently. Related: the postgres healthcheck runs `pg_isready` over the Unix
-  socket while the init scripts still have TCP listening disabled, so compose
-  reports the container healthy and releases the app into a refused connection.
-  This bit me twice during setup.
-- `Validate` accepts a `duration_sec` past int32, which `calls.duration_sec`
-  cannot store. That is a 500 today and should be a 400.
-- `occurred_at` is never stored as a column, only inside the payload JSON.
-- `failed` and `no_answer` increment `call_count` exactly like `completed`, even
-  though `IncrementAccountStats` is documented as folding in "one completed
-  call". That reads like a product decision rather than a bug, so I left it
-  alone.
+- `getAccountStats` reads only the in-memory cache, with no fallback to
+  Postgres. Fine on one replica; incoherent the moment there is more than one.
+- `AllAccountStats` loads every account into memory at startup — unbounded in
+  principle, though fine at the scale this runs at.
+- Postgres reports itself healthy over the Unix socket while its init scripts
+  still have TCP listening disabled, so compose can release the app into a
+  connection that gets refused. I bounded how long `store.New` will wait on that
+  connection, but there is still no retry — a transient failure still exits the
+  process rather than backing off and trying again. This bit me twice locally.
+- `occurred_at` is decoded from the payload but never stored as its own column,
+  only inside the JSON blob.
+- `failed` and `no_answer` increment `call_count` exactly like `completed`. That
+  reads like a product decision rather than a bug, so I left it alone rather
+  than guessing.
+
+## Security
+
+Out of scope per the brief — authentication, signature verification and rate
+limiting are explicitly not what this exercise is testing — but worth naming
+rather than leaving silent, since several are the kind of thing that would come
+up in production before the throughput ever did:
+
+- No signature verification or authentication on the webhook, and no
+  authorization on the stats read. Anyone who can reach the endpoint can inflate
+  an account's numbers or read another account's totals. This is what I would do
+  first, ahead of everything else on this list.
+- No HTTP server timeouts (`ReadHeaderTimeout`, `ReadTimeout`, `WriteTimeout`,
+  `IdleTimeout`) and no request body size limit. A slow, unauthenticated client
+  can hold connections open indefinitely or send an oversized body.
+- One cheap POST with a `recording_url` costs the caller nothing but holds a
+  goroutine for up to 30 seconds and takes a pooled connection at the end of it,
+  against a pool of 20. A modest burst of these can starve ingestion for
+  everyone.
+- Compose publishes Postgres and Redis on `0.0.0.0`, and Redis has no password.
+  Fine for local development; not something to carry into a shared environment
+  unchanged.
+- The container runs as root, the database connection uses `sslmode=disable`,
+  and credentials are hardcoded in `docker-compose.yml`.
+- `recording_url` is stored in plaintext in both `calls` and inside the `events`
+  payload, with no expiry. If these are ever capability URLs rather than public
+  links, that is a long-lived secret duplicated across two tables.
+- `govulncheck` found six reachable CVEs. I bumped `golang.org/x/text` to
+  v0.39.0, which was the one dependency actually behind. The other five are in
+  the standard library itself (`crypto/tls`, `net/http`, `encoding/xml`,
+  `encoding/asn1`) and need a `go1.26.6` toolchain — the Dockerfile currently
+  builds on `golang:1.25`, so the deployed binary is older than what I tested
+  with locally.
 
 ## Tests
 
-Four tests fail against the original code and pass after the fix: concurrent
-redeliveries, the cache race (under `-race`), unmarked recordings, and the
-poisoned retry. Two are regression tests rather than fails-first, because the fix
-introduces the API the test calls — draining background work on shutdown, and
-restoring stats at startup. `TestRestoreStatsSurvivesRestart` at least asserts
-the broken state explicitly before restoring.
+Seven tests fail against the code they are checking and pass after the fix:
+concurrent redeliveries, the cache race (under `-race`), unmarked recordings,
+the poisoned retry, the fake shutdown deadline, restated calls being
+double-counted, and an oversized duration returning 500 instead of 400. Two are
+regression tests rather than fails-first, because the fix introduces the API the
+test calls — draining background work on shutdown, and restoring stats at
+startup. `TestRestoreStatsSurvivesRestart` at least asserts the broken state
+explicitly before restoring.
 
 Run the suite with `-race`. The cache defect is invisible without it.
