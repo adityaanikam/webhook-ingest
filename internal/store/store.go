@@ -28,6 +28,23 @@ type Stats struct {
 	TotalDurationSec int64
 }
 
+// DeliveryResult describes what one delivery actually changed, so callers
+// holding their own copy of the totals can apply the same movement.
+type DeliveryResult struct {
+	// Recorded is false when the event had already been stored. Nothing was
+	// written and the remaining fields carry no meaning.
+	Recorded bool
+
+	// NewCall distinguishes a call reported for the first time from one that
+	// was restated by a later event and is therefore already counted.
+	NewCall bool
+
+	// DurationDelta is how far the account's total duration moved. For a
+	// restatement it is the difference from the previous report, and it can be
+	// negative.
+	DurationDelta int
+}
+
 // Store is a Postgres-backed repository.
 type Store struct {
 	pool *pgxpool.Pool
@@ -58,6 +75,18 @@ const (
 		ON CONFLICT (account_id) DO UPDATE SET
 		    call_count         = account_stats.call_count + 1,
 		    total_duration_sec = account_stats.total_duration_sec + EXCLUDED.total_duration_sec`
+
+	// Locked so that two events restating the same call cannot both read the
+	// old duration and both apply their delta against it.
+	lockCallDurationSQL = `
+		SELECT duration_sec FROM calls WHERE call_id = $1 FOR UPDATE`
+
+	// Applied when a call is restated rather than reported for the first time:
+	// the call was counted already, so only its duration can still move.
+	adjustAccountDurationSQL = `
+		UPDATE account_stats
+		SET total_duration_sec = total_duration_sec + $2
+		WHERE account_id = $1`
 )
 
 // New opens a connection pool bounded to maxConns.
@@ -121,10 +150,10 @@ func (s *Store) InsertEvent(ctx context.Context, e Event) error {
 // Which delivery wins is decided by the unique index on event_id rather than by
 // the caller: the winner gets its row back from RETURNING, and any delivery
 // colliding with a stored event_id gets no rows at all.
-func (s *Store) RecordDelivery(ctx context.Context, e Event) (bool, error) {
+func (s *Store) RecordDelivery(ctx context.Context, e Event) (DeliveryResult, error) {
 	tx, err := s.pool.Begin(ctx)
 	if err != nil {
-		return false, err
+		return DeliveryResult{}, err
 	}
 	// Undoes every write above unless the commit lands first, in which case
 	// this rollback is a no-op.
@@ -134,24 +163,51 @@ func (s *Store) RecordDelivery(ctx context.Context, e Event) (bool, error) {
 	err = tx.QueryRow(ctx, insertEventIfNewSQL,
 		e.EventID, e.CallID, e.AccountID, e.Payload).Scan(&id)
 	if errors.Is(err, pgx.ErrNoRows) {
-		return false, nil
+		return DeliveryResult{}, nil
 	}
 	if err != nil {
-		return false, err
+		return DeliveryResult{}, err
+	}
+
+	// A call can be described by more than one event — a correction, or a later
+	// status update — and the upsert below collapses those into the single row
+	// that calls.call_id allows. Counting each event would then report more
+	// calls than happened, so read the call's current state first to tell a
+	// first report apart from a restatement. The row lock holds until commit,
+	// which serialises concurrent events for the same call.
+	var previousDuration int
+	restated := true
+	err = tx.QueryRow(ctx, lockCallDurationSQL, e.CallID).Scan(&previousDuration)
+	if errors.Is(err, pgx.ErrNoRows) {
+		restated = false
+	} else if err != nil {
+		return DeliveryResult{}, err
 	}
 
 	if _, err := tx.Exec(ctx, upsertCallSQL,
 		e.CallID, e.AccountID, e.Status, e.DurationSec, e.RecordingURL); err != nil {
-		return false, err
+		return DeliveryResult{}, err
 	}
-	if _, err := tx.Exec(ctx, incrementAccountStatsSQL, e.AccountID, e.DurationSec); err != nil {
-		return false, err
+
+	result := DeliveryResult{Recorded: true, NewCall: !restated, DurationDelta: e.DurationSec}
+
+	if restated {
+		// Already counted as a call. Move the total by the difference so the
+		// aggregate reflects the latest duration rather than the sum of every
+		// version of it.
+		result.DurationDelta = e.DurationSec - previousDuration
+		if _, err := tx.Exec(ctx, adjustAccountDurationSQL,
+			e.AccountID, result.DurationDelta); err != nil {
+			return DeliveryResult{}, err
+		}
+	} else if _, err := tx.Exec(ctx, incrementAccountStatsSQL, e.AccountID, e.DurationSec); err != nil {
+		return DeliveryResult{}, err
 	}
 
 	if err := tx.Commit(ctx); err != nil {
-		return false, err
+		return DeliveryResult{}, err
 	}
-	return true, nil
+	return result, nil
 }
 
 // UpsertCall creates or refreshes the call record for this event.

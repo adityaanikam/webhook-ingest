@@ -69,3 +69,20 @@ func (c *Cache) Record(accountID string, durationSec int) {
 	s.CallCount++
 	s.TotalDurationSec += int64(durationSec)
 }
+
+// Adjust moves an account's total duration without counting another call. It
+// is for a call restated by a later event: the call was counted when it was
+// first reported, and only its duration can still change. The delta may be
+// negative if the call turned out to be shorter than first reported.
+func (c *Cache) Adjust(accountID string, durationDelta int) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
+	s, ok := c.m[accountID]
+	if !ok {
+		// Nothing counted this account yet, so there is no call to correct.
+		// Postgres remains the authority and a restart will reconcile.
+		return
+	}
+	s.TotalDurationSec += int64(durationDelta)
+}

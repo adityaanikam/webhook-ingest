@@ -2,6 +2,7 @@ package ingest_test
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"net/http"
 	"strings"
@@ -343,5 +344,93 @@ func TestConcurrentRedeliveriesCountOnce(t *testing.T) {
 	}
 	if got.TotalDurationSec != 143 {
 		t.Errorf("account total_duration_sec is %d, want 143", got.TotalDurationSec)
+	}
+}
+
+// TestRestatedCallIsCountedOnce covers a call that the provider reports more
+// than once under different event ids — a correction, or a later status update.
+//
+// calls.call_id is the primary key and the call upsert replaces the row, so the
+// calls table holds one row however many events describe it. The account
+// aggregate was incremented per event regardless, so a single call restated
+// once was reported as two calls and its two durations were added together.
+// That is the "counts drifting higher than the actual number of calls" in the
+// ops report, and it is a separate cause from the redelivery race.
+//
+// Deduplication does not help here: these are genuinely different events, each
+// carrying real information. The second one restates the call rather than
+// repeating it.
+func TestRestatedCallIsCountedOnce(t *testing.T) {
+	srv, st := testutil.NewServer(t)
+	eventID, callID, accountID := testutil.IDs(t, st)
+	ctx := context.Background()
+
+	event := func(suffix string, durationSec int) string {
+		return fmt.Sprintf(`{
+		  "event_id":      %q,
+		  "call_id":       %q,
+		  "account_id":    %q,
+		  "status":        "completed",
+		  "duration_sec":  %d,
+		  "occurred_at":   "2026-08-13T09:12:00Z"
+		}`, eventID+suffix, callID, accountID, durationSec)
+	}
+
+	if resp := post(t, srv.URL+"/webhooks/calls", event("_a", 100)); resp.StatusCode != http.StatusOK {
+		t.Fatalf("first report: got %d, want 200", resp.StatusCode)
+	}
+	if resp := post(t, srv.URL+"/webhooks/calls", event("_b", 120)); resp.StatusCode != http.StatusOK {
+		t.Fatalf("restatement: got %d, want 200", resp.StatusCode)
+	}
+
+	// Both events are genuinely new, so both belong in the events table.
+	var events int
+	row := st.Pool().QueryRow(ctx, `SELECT count(*) FROM events WHERE account_id = $1`, accountID)
+	if err := row.Scan(&events); err != nil {
+		t.Fatalf("scan events: %v", err)
+	}
+	if events != 2 {
+		t.Errorf("stored %d events, want 2", events)
+	}
+
+	// One call happened, and it lasted as long as the latest report says.
+	var calls int
+	row = st.Pool().QueryRow(ctx, `SELECT count(*) FROM calls WHERE account_id = $1`, accountID)
+	if err := row.Scan(&calls); err != nil {
+		t.Fatalf("scan calls: %v", err)
+	}
+	if calls != 1 {
+		t.Errorf("stored %d calls, want 1", calls)
+	}
+
+	got, err := st.AccountStats(ctx, accountID)
+	if err != nil {
+		t.Fatalf("AccountStats: %v", err)
+	}
+	if got.CallCount != 1 {
+		t.Errorf("account call_count is %d, want 1", got.CallCount)
+	}
+	if got.TotalDurationSec != 120 {
+		t.Errorf("account total_duration_sec is %d, want 120", got.TotalDurationSec)
+	}
+
+	// The endpoint serves the in-memory cache rather than the table above, so
+	// the two copies have to have moved by the same amount. A restatement that
+	// updated only one of them would leave them disagreeing until a restart.
+	resp, err := http.Get(srv.URL + "/accounts/" + accountID + "/stats")
+	if err != nil {
+		t.Fatalf("get stats: %v", err)
+	}
+	defer func() { _ = resp.Body.Close() }()
+
+	var cached struct {
+		CallCount        int64 `json:"call_count"`
+		TotalDurationSec int64 `json:"total_duration_sec"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&cached); err != nil {
+		t.Fatalf("decode stats: %v", err)
+	}
+	if cached.CallCount != got.CallCount || cached.TotalDurationSec != got.TotalDurationSec {
+		t.Errorf("endpoint reports %+v, but the durable aggregate holds %+v", cached, got)
 	}
 }

@@ -116,18 +116,24 @@ func (s *Service) Ingest(ctx context.Context, evt Event) error {
 	// every concurrent redelivery saw "not present" and proceeded, so the
 	// decision belongs to the unique index instead: exactly one delivery
 	// commits, and the rest stop here having counted nothing.
-	recorded, err := s.store.RecordDelivery(ctx, rec)
+	result, err := s.store.RecordDelivery(ctx, rec)
 	if err != nil {
 		return err
 	}
-	if !recorded {
+	if !result.Recorded {
 		s.log.Info("duplicate delivery ignored", "event_id", evt.EventID)
 		return nil
 	}
 
 	// Only after the transaction commits, so a rolled-back delivery cannot
-	// leave the in-memory totals ahead of the durable ones.
-	s.cache.Record(rec.AccountID, rec.DurationSec)
+	// leave the in-memory totals ahead of the durable ones. The cache applies
+	// exactly the movement the transaction applied, or the two copies of these
+	// numbers drift apart again.
+	if result.NewCall {
+		s.cache.Record(rec.AccountID, result.DurationDelta)
+	} else {
+		s.cache.Adjust(rec.AccountID, result.DurationDelta)
+	}
 
 	// Recordings are slow to fetch, so that part does not block the provider.
 	if rec.RecordingURL != "" {
